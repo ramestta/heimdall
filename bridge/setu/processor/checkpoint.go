@@ -24,6 +24,9 @@ import (
 	hmTypes "github.com/maticnetwork/heimdall/types"
 )
 
+var errChildBehindCheckpoint = errors.New("child chain is behind the committed checkpoint")
+var errChildCheckpointRootMismatch = errors.New("child history differs from the committed checkpoint")
+
 // CheckpointProcessor - processor for checkpoint queue.
 type CheckpointProcessor struct {
 	BaseProcessor
@@ -125,6 +128,10 @@ func (cp *CheckpointProcessor) sendCheckpointToHeimdall(headerBlockStr string) (
 		// process latest confirmed child block only
 		chainmanagerParams := checkpointContext.ChainmanagerParams
 		cp.Logger.Debug("no of checkpoint confirmations required", "maticchainTxConfirmations", chainmanagerParams.MaticchainTxConfirmations)
+		if header.Number.Uint64() <= chainmanagerParams.MaticchainTxConfirmations {
+			cp.Logger.Info("Waiting for child confirmations", "head", header.Number.Uint64())
+			return nil
+		}
 		latestConfirmedChildBlock := header.Number.Uint64() - chainmanagerParams.MaticchainTxConfirmations
 		if latestConfirmedChildBlock <= 0 {
 			cp.Logger.Error("no of blocks on childchain is less than confirmations required", "childChainBlocks", header.Number.Uint64(), "confirmationsRequired", chainmanagerParams.MaticchainTxConfirmations)
@@ -133,6 +140,10 @@ func (cp *CheckpointProcessor) sendCheckpointToHeimdall(headerBlockStr string) (
 
 		expectedCheckpointState, err := cp.nextExpectedCheckpoint(checkpointContext, latestConfirmedChildBlock)
 		if err != nil {
+			if errors.Is(err, errChildBehindCheckpoint) || errors.Is(err, errChildCheckpointRootMismatch) {
+				cp.Logger.Info("Checkpoint held: child recovery integrity", "head", latestConfirmedChildBlock, "error", err)
+				return nil
+			}
 			cp.Logger.Error("Error while calculate next expected checkpoint", "error", err)
 			return err
 		}
@@ -306,6 +317,27 @@ func (cp *CheckpointProcessor) handleCheckpointNoAck() {
 		return
 	}
 
+	// Rotation cannot produce a checkpoint while the child is behind L1.
+	child, err := cp.contractConnector.GetMaticChainBlock(nil)
+	if err != nil || child == nil || child.Number == nil {
+		cp.Logger.Error("NO-ACK held: child head unavailable", "error", err)
+		return
+	}
+	confirmations := checkpointContext.ChainmanagerParams.MaticchainTxConfirmations
+	if child.Number.Uint64() <= confirmations {
+		return
+	}
+	expected, err := cp.nextExpectedCheckpoint(checkpointContext, child.Number.Uint64()-confirmations)
+	if err != nil || expected == nil || expected.newEnd == 0 || expected.newStart >= expected.newEnd {
+		cp.Logger.Info("NO-ACK held: child checkpoint range unavailable", "head", child.Number.Uint64(), "error", err)
+		return
+	}
+	latest, err := util.GetlastestCheckpoint(cp.cliCtx)
+	if err != nil || latest == nil || latest.EndBlock != expected.currentHeaderBlock.end {
+		cp.Logger.Info("NO-ACK held: L1/Heimdall ACK state differs", "error", err)
+		return
+	}
+
 	lastCreatedAt, err := cp.getLatestCheckpointTime(checkpointContext)
 	if err != nil {
 		cp.Logger.Error("Error fetching latest checkpoint time from rootchain", "error", err)
@@ -353,7 +385,7 @@ func (cp *CheckpointProcessor) nextExpectedCheckpoint(checkpointContext *Checkpo
 	currentHeaderBlockNumber := big.NewInt(0).SetUint64(_currentHeaderBlock)
 
 	// get header info
-	_, currentStart, currentEnd, lastCheckpointTime, _, err := cp.contractConnector.GetHeaderInfo(currentHeaderBlockNumber.Uint64(), rootChainInstance, checkpointParams.ChildBlockInterval)
+	committedRoot, currentStart, currentEnd, lastCheckpointTime, _, err := cp.contractConnector.GetHeaderInfo(currentHeaderBlockNumber.Uint64(), rootChainInstance, checkpointParams.ChildBlockInterval)
 	if err != nil {
 		cp.Logger.Error("Error while fetching current header block object from rootchain", "error", err)
 		return nil, err
@@ -368,8 +400,23 @@ func (cp *CheckpointProcessor) nextExpectedCheckpoint(checkpointContext *Checkpo
 		start = start + 1
 	}
 
-	// get diff
-	diff := latestChildBlock - start + 1
+	// Check before unsigned subtraction; recovery may put the child behind L1.
+	if latestChildBlock < start {
+		return nil, errChildBehindCheckpoint
+	}
+	if _currentHeaderBlock > 0 {
+		currentRoot, rootErr := cp.contractConnector.GetRootHash(currentStart, currentEnd, checkpointParams.MaxCheckpointLength)
+		if rootErr != nil {
+			return nil, rootErr
+		}
+		if common.BytesToHash(currentRoot) != committedRoot {
+			return nil, errChildCheckpointRootMismatch
+		}
+	}
+	diff, err := checkpointBlockDiff(start, latestChildBlock)
+	if err != nil {
+		return nil, err
+	}
 	// process if diff > 0 (positive)
 	if diff > 0 {
 		expectedDiff := diff - diff%checkpointParams.AvgCheckpointLength
